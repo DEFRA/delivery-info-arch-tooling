@@ -9,6 +9,7 @@ jest.mock('../../lib/confluence/lib/api-client', () => ({
   setConfig: jest.fn(),
   findPageByTitle: jest.fn(),
   findCurrentPageId: jest.fn(),
+  getSpaceId: jest.fn(),
   confluenceRequest: jest.fn()
 }))
 
@@ -16,6 +17,7 @@ jest.mock('../../lib/confluence/lib/page-manager', () => ({
   setConfig: jest.fn(),
   isPageSafeToUpdate: jest.fn(),
   createPagePayload: jest.fn(),
+  setFullWidth: jest.fn(),
   addLabelToPage: jest.fn(),
   handle403Error: jest.fn()
 }))
@@ -107,6 +109,7 @@ describe('publishing a markdown page', () => {
       page: { results: [{ id: '555', version: { number: 3 }, status: 'current' }] }
     })
     apiClient.findCurrentPageId.mockResolvedValue('999')
+    apiClient.getSpaceId.mockResolvedValue('98765')
     apiClient.confluenceRequest.mockResolvedValue({ status: 200, body: {} })
     pageManager.isPageSafeToUpdate.mockResolvedValue(true)
     pageManager.createPagePayload.mockReturnValue({})
@@ -121,6 +124,7 @@ describe('publishing a markdown page', () => {
     const calls = []
     pageManager.createPagePayload.mockImplementation((title, body, parent, version) =>
       version ? { version: { number: version } } : {})
+    pageManager.setFullWidth.mockImplementation(async () => { calls.push('full-width') })
     pageManager.addLabelToPage.mockImplementation(async () => { calls.push('label') })
     imageHandler.uploadImageAttachment.mockImplementation(async (pageId, imagePath) => {
       const name = path.basename(imagePath)
@@ -129,7 +133,7 @@ describe('publishing a markdown page', () => {
     })
     apiClient.confluenceRequest.mockImplementation(async (method, endpoint, { body } = {}) => {
       if (method === 'POST') {
-        calls.push('POST /content')
+        calls.push(`POST ${endpoint}`)
         return { status: 201, body: { id: '600' } }
       }
       if (method === 'PUT') {
@@ -160,7 +164,7 @@ describe('publishing a markdown page', () => {
 
     await publish(options)
 
-    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', expect.anything(), '1', 4, 'EUDP', true, false)
+    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', expect.anything(), '1', 4, null, true, false, '555')
   })
 
   it('moves the page under the parent its frontmatter names, found by title', async () => {
@@ -173,7 +177,7 @@ describe('publishing a markdown page', () => {
     await publish(options)
 
     expect(apiClient.findPageByTitle).toHaveBeenCalledWith('Parent Page', 'EUDP', options.auth)
-    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', expect.anything(), '777', 4, 'EUDP', true, true)
+    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', expect.anything(), '777', 4, null, true, true, '555')
   })
 
   it('fails the page rather than publish it in the wrong place when the named parent does not exist', async () => {
@@ -192,7 +196,7 @@ describe('publishing a markdown page', () => {
     imageHandler.uploadImageAttachment.mockResolvedValue({ attachmentId: 'att1', fileId: 'f1', filename: 'd.svg' })
     const stored = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'x', marks: [{ type: 'link', attrs: { href: '#nowhere' } }] }] }] }
     apiClient.confluenceRequest.mockImplementation(async (method, endpoint) =>
-      method === 'GET' && endpoint === '/content/555?expand=body.atlas_doc_format'
+      method === 'GET' && endpoint === '/api/v2/pages/555?body-format=atlas_doc_format'
         ? { status: 200, body: { title: 'Page', body: { atlas_doc_format: { value: JSON.stringify(stored) } } } }
         : { status: 200, body: {} })
 
@@ -221,7 +225,7 @@ describe('publishing a markdown page', () => {
     const result = await publish(options)
 
     expect(result).toMatchObject({ success: 1, failed: 0, skipped: 1 })
-    expect(calls).toEqual(['upload a.svg to 555', 'upload b.svg to 555', 'PUT /content/555 v4', 'label'])
+    expect(calls).toEqual(['upload a.svg to 555', 'upload b.svg to 555', 'PUT /api/v2/pages/555 v4', 'label'])
     expect(imageHandler.replaceImagePlaceholdersAtlas).toHaveBeenCalledWith(expect.anything(), [
       expect.objectContaining({ viewId: 'a.svg', originalPath: 'diagrams/a.svg', attachmentInfo: 'att-a|f|a.svg' }),
       expect.objectContaining({ viewId: 'b.svg', originalPath: 'diagrams/b.svg', attachmentInfo: 'att-b|f|b.svg' })
@@ -257,7 +261,7 @@ describe('publishing a markdown page', () => {
     expect(imageHandler.replaceImagePlaceholdersAtlas).toHaveBeenCalledWith(
       expect.anything(), [expect.objectContaining({ viewId: 'd.svg', attachmentInfo: 'att1|f13|d.svg' })], '555'
     )
-    expect(apiClient.confluenceRequest).toHaveBeenCalledWith('PUT', '/content/555', expect.anything())
+    expect(apiClient.confluenceRequest).toHaveBeenCalledWith('PUT', '/api/v2/pages/555', expect.anything())
     expect(console.error).not.toHaveBeenCalledWith('    → Uploaded manual diagram: d.svg')
   })
 
@@ -268,7 +272,10 @@ describe('publishing a markdown page', () => {
     const result = await publish(options)
 
     expect(result).toMatchObject({ success: 1, failed: 0, skipped: 1 })
-    expect(calls).toEqual(['POST /content', 'label', 'upload d.svg to 600', 'PUT /content/600 v2'])
+    expect(calls).toEqual(['POST /api/v2/pages', 'full-width', 'label', 'upload d.svg to 600', 'PUT /api/v2/pages/600 v2'])
+    expect(apiClient.getSpaceId).toHaveBeenCalledWith('EUDP', options.auth)
+    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', expect.anything(), '1', null, '98765', true)
+    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', expect.anything(), '1', 2, null, true, false, '600')
     expect(imageHandler.replaceImagePlaceholdersAtlas).toHaveBeenCalledWith(expect.anything(), expect.anything(), '600')
     expect(console.error).toHaveBeenCalledWith('  ✅ Created successfully (ID: 600)')
   })
@@ -281,7 +288,7 @@ describe('publishing a markdown page', () => {
     const result = await publish(options)
 
     expect(result).toMatchObject({ success: 0, failed: 1, skipped: 1 })
-    expect(calls).toEqual(['POST /content', 'label'])
+    expect(calls).toEqual(['POST /api/v2/pages', 'full-width', 'label'])
     expect(console.error).toHaveBeenCalledWith('  ✅ Created successfully (ID: 600)')
     expect(console.error).toHaveBeenCalledWith(
       '  ❌ Failed to publish docs/systems/EUDP/page.md: 1 image upload(s) failed: d.svg'
@@ -293,12 +300,12 @@ describe('publishing a markdown page', () => {
     pageManager.handle403Error.mockResolvedValue({ canContinue: true })
     apiClient.confluenceRequest.mockImplementation(async (method, endpoint, { body } = {}) => {
       if (method === 'POST') {
-        calls.push('POST /content')
+        calls.push(`POST ${endpoint}`)
         return { status: 201, body: { id: '600' } }
       }
       if (method === 'PUT') {
         calls.push(`PUT ${endpoint} v${body.version.number}`)
-        return { status: endpoint === '/content/555' ? 403 : 200, body: {} }
+        return { status: endpoint === '/api/v2/pages/555' ? 403 : 200, body: {} }
       }
       return { status: 200, body: {} }
     })
@@ -307,7 +314,7 @@ describe('publishing a markdown page', () => {
 
     expect(result).toMatchObject({ success: 1, failed: 0, skipped: 1 })
     expect(calls).toEqual([
-      'upload d.svg to 555', 'PUT /content/555 v4', 'POST /content', 'label', 'upload d.svg to 600', 'PUT /content/600 v2'
+      'upload d.svg to 555', 'PUT /api/v2/pages/555 v4', 'POST /api/v2/pages', 'full-width', 'label', 'upload d.svg to 600', 'PUT /api/v2/pages/600 v2'
     ])
     expect(imageHandler.replaceImagePlaceholdersAtlas).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), '600')
   })
@@ -386,7 +393,7 @@ describe('publishing a markdown page', () => {
       '<p>storage body</p>', [expect.objectContaining({ viewId: 'd.svg' })], 'storage'
     )
     expect(imageHandler.replaceImagePlaceholdersAtlas).not.toHaveBeenCalled()
-    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', '<p>storage body with image</p>', '1', 4, 'EUDP', false, false)
+    expect(pageManager.createPagePayload).toHaveBeenCalledWith('Page', '<p>storage body with image</p>', '1', 4, null, false, false, '555')
   })
 
   it('counts the page as failed and writes nothing when one of two uploads fails', async () => {

@@ -7,17 +7,64 @@ global.fetch = jest.fn()
 
 const {
   setConfig,
+  resetCache,
   confluenceRequest,
+  getSpaceId,
   searchPagesByTitle,
   getPageByTitle,
   findPageByTitle,
   findCurrentPageId
 } = require('../../lib/confluence/lib/api-client')
 
+const jsonResponse = (status, body) => ({
+  status,
+  ok: status >= 200 && status < 300,
+  text: jest.fn().mockResolvedValue(typeof body === 'string' ? body : JSON.stringify(body)),
+  headers: new Map()
+})
+
+// Look the space up once so the tests that follow see only their own calls
+async function primeSpaceId (spaceKey, spaceId) {
+  global.fetch.mockResolvedValueOnce(jsonResponse(200, { results: [{ id: spaceId, key: spaceKey }] }))
+  await getSpaceId(spaceKey, { username: 'user', apiToken: 'token' })
+  jest.clearAllMocks()
+}
+
 describe('api-client', () => {
   beforeEach(() => {
     jest.clearAllMocks()
+    resetCache()
     setConfig({ confluenceUrl: 'https://test.atlassian.net' })
+  })
+
+  describe('v2 routing', () => {
+    it('sends an /api/v2/ endpoint to the v2 REST API', async () => {
+      global.fetch.mockResolvedValueOnce(jsonResponse(200, {}))
+
+      await confluenceRequest('GET', '/api/v2/pages/123', { auth: { username: 'user', apiToken: 'token' } })
+
+      expect(global.fetch).toHaveBeenCalledWith('https://test.atlassian.net/wiki/api/v2/pages/123', expect.anything())
+    })
+  })
+
+  describe('getSpaceId', () => {
+    const auth = { username: 'user', apiToken: 'token' }
+
+    it('looks the space up by key once and caches its ID', async () => {
+      global.fetch.mockResolvedValueOnce(jsonResponse(200, { results: [{ id: 98765, key: 'EUDP' }] }))
+
+      expect(await getSpaceId('EUDP', auth)).toBe('98765')
+      expect(await getSpaceId('EUDP', auth)).toBe('98765')
+
+      expect(global.fetch).toHaveBeenCalledTimes(1)
+      expect(global.fetch).toHaveBeenCalledWith('https://test.atlassian.net/wiki/api/v2/spaces?keys=EUDP', expect.anything())
+    })
+
+    it('throws when no space has the key', async () => {
+      global.fetch.mockResolvedValueOnce(jsonResponse(200, { results: [] }))
+
+      await expect(getSpaceId('NOPE', auth)).rejects.toThrow("space 'NOPE' not found (HTTP 200)")
+    })
   })
 
   describe('setConfig', () => {
@@ -234,6 +281,8 @@ describe('api-client', () => {
   })
 
   describe('getPageByTitle', () => {
+    beforeEach(() => primeSpaceId('TEST', '111'))
+
     it('should get page by title', async () => {
       const mockResponse = {
         status: 200,
@@ -301,6 +350,28 @@ describe('api-client', () => {
   })
 
   describe('findPageByTitle', () => {
+    beforeEach(() => primeSpaceId('TEST', '111'))
+
+    it('looks up current and archived pages through the v2 API, with the parent as last ancestor', async () => {
+      global.fetch.mockResolvedValueOnce(jsonResponse(200, {
+        results: [{ id: '123', title: 'Test Page', status: 'current', parentId: '77', parentType: 'folder', version: { number: 4 } }]
+      }))
+
+      const result = await findPageByTitle('Test Page', 'TEST', { username: 'user', apiToken: 'token' })
+
+      expect(global.fetch).toHaveBeenCalledWith(
+        'https://test.atlassian.net/wiki/api/v2/pages?space-id=111&title=Test%20Page&status=current,archived&limit=50',
+        expect.anything()
+      )
+      expect(result.count).toBe(1)
+      expect(result.page.results[0]).toMatchObject({
+        id: '123',
+        type: 'page',
+        version: { number: 4 },
+        ancestors: [{ id: '77', type: 'folder' }]
+      })
+    })
+
     it('should find page using direct lookup', async () => {
       const mockResponse = {
         status: 200,
@@ -350,68 +421,11 @@ describe('api-client', () => {
       expect(result.count).toBe(1)
     })
 
-    it('should fallback to listing all pages if CQL fails', async () => {
-      const mockResponse1 = {
-        status: 404,
-        ok: false,
-        text: jest.fn().mockResolvedValue('Not found'),
-        headers: new Map()
-      }
-      const mockResponse2 = {
-        status: 500,
-        ok: false,
-        text: jest.fn().mockResolvedValue('CQL error'),
-        headers: new Map()
-      }
-      const mockResponse3 = {
-        status: 200,
-        ok: true,
-        text: jest.fn().mockResolvedValue(JSON.stringify({
-          results: [
-            { id: '456', title: 'Other Page' },
-            { id: '123', title: 'Test Page' }
-          ],
-          size: 2
-        })),
-        headers: new Map()
-      }
+    it('should return empty results if page not found, without listing every page in the space', async () => {
       global.fetch
-        .mockResolvedValueOnce(mockResponse1)
-        .mockResolvedValueOnce(mockResponse2)
-        .mockResolvedValueOnce(mockResponse3)
-
-      const result = await findPageByTitle('Test Page', 'TEST', {
-        username: 'user',
-        apiToken: 'token'
-      })
-
-      expect(result.count).toBeGreaterThan(0)
-      expect(result.page.results.find(p => p.id === '123')).toBeDefined()
-    })
-
-    it('should return empty results if page not found', async () => {
-      const mockResponse1 = {
-        status: 404,
-        ok: false,
-        text: jest.fn().mockResolvedValue('Not found'),
-        headers: new Map()
-      }
-      const mockResponse2 = {
-        status: 200,
-        ok: true,
-        text: jest.fn().mockResolvedValue(JSON.stringify({ results: [] })),
-        headers: new Map()
-      }
-      const mockResponse3 = {
-        status: 200,
-        ok: true,
-        text: jest.fn().mockResolvedValue(JSON.stringify({ results: [] })),
-        headers: new Map()
-      }
-      global.fetch
-        .mockResolvedValueOnce(mockResponse1)
-        .mockResolvedValueOnce(mockResponse2)
-        .mockResolvedValueOnce(mockResponse3)
+        .mockResolvedValueOnce(jsonResponse(200, { results: [] })) // v2 title lookup
+        .mockResolvedValueOnce(jsonResponse(200, { results: [] })) // CQL with status filter
+        .mockResolvedValueOnce(jsonResponse(200, { results: [] })) // CQL without status filter
 
       const result = await findPageByTitle('Nonexistent', 'TEST', {
         username: 'user',
@@ -420,11 +434,14 @@ describe('api-client', () => {
 
       expect(result.count).toBe(0)
       expect(result.page.results).toEqual([])
+      expect(global.fetch).toHaveBeenCalledTimes(3)
     })
   })
 
   describe('findCurrentPageId', () => {
     const auth = { username: 'user', apiToken: 'token' }
+
+    beforeEach(() => primeSpaceId('EUDP', '222'))
 
     it('returns the ID of the page with the exact title', async () => {
       global.fetch.mockResolvedValueOnce({
@@ -437,7 +454,7 @@ describe('api-client', () => {
       const result = await findCurrentPageId('A Page: With Colon', 'EUDP', auth)
 
       expect(global.fetch).toHaveBeenCalledWith(
-        'https://test.atlassian.net/wiki/rest/api/content?spaceKey=EUDP&title=A%20Page%3A%20With%20Colon',
+        'https://test.atlassian.net/wiki/api/v2/pages?space-id=222&title=A%20Page%3A%20With%20Colon&status=current&limit=50',
         expect.anything()
       )
       expect(result).toBe('456')
