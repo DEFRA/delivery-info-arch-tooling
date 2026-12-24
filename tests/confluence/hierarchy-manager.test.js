@@ -8,13 +8,17 @@ const apiClient = require('../../lib/confluence/lib/api-client')
 jest.mock('../../lib/confluence/lib/api-client', () => ({
   confluenceRequest: jest.fn(),
   getPageByTitle: jest.fn(),
+  getSpaceId: jest.fn(),
   searchPagesByTitle: jest.fn()
 }))
 
 jest.mock('../../lib/confluence/lib/page-manager', () => ({
   createPagePayload: jest.fn(),
+  setFullWidth: jest.fn(),
   addLabelToPage: jest.fn()
 }))
+
+const pageManager = require('../../lib/confluence/lib/page-manager')
 
 jest.mock('../../lib/confluence/lib/github', () => ({
   getGitHubSourceUrl: jest.fn(() => 'https://github.com/DEFRA/test-repo/tree/main/docs')
@@ -109,6 +113,21 @@ describe('hierarchy-manager', () => {
       expect(apiClient.confluenceRequest).not.toHaveBeenCalled()
     })
 
+    it('creates a missing folder page through the v2 API in the space it looks up', async () => {
+      apiClient.getPageByTitle.mockResolvedValueOnce({ results: [] })
+      apiClient.getSpaceId.mockResolvedValueOnce('98765')
+      pageManager.createPagePayload.mockReturnValueOnce({ title: 'Current State Views' })
+      apiClient.confluenceRequest.mockResolvedValueOnce({ status: 200, body: { id: 'new-456' } })
+      const auth = { username: 'user', apiToken: 'token' }
+
+      const result = await hierarchyManager.getOrCreateFolder('Current State Views', 'parent-123', 'TIDIA', null, auth)
+
+      expect(result).toBe('new-456')
+      expect(pageManager.createPagePayload).toHaveBeenCalledWith('Current State Views', expect.any(Object), 'parent-123', null, '98765', true)
+      expect(apiClient.confluenceRequest).toHaveBeenCalledWith('POST', '/api/v2/pages', { auth, body: { title: 'Current State Views' } })
+      expect(pageManager.setFullWidth).toHaveBeenCalledWith('new-456', auth)
+    })
+
     it('should not update existing folder pages during dry run', async () => {
       hierarchyManager.setConfig({ configPath: 'C:/temp/confluence-config.json', dryRun: true })
       apiClient.getPageByTitle.mockResolvedValueOnce({
@@ -118,10 +137,9 @@ describe('hierarchy-manager', () => {
         status: 200,
         body: {
           body: {
-            storage: { value: '<ac:structured-macro ac:name="error"></ac:structured-macro>' },
-            atlas_doc_format: { value: '' }
+            atlas_doc_format: { value: '{"type":"doc","content":[{"type":"panel","attrs":{"panelType":"error"}}]}' }
           },
-          metadata: { labels: { results: [{ name: 'generated' }] } },
+          labels: { results: [{ name: 'generated' }] },
           version: { number: 1 }
         }
       })
@@ -138,7 +156,7 @@ describe('hierarchy-manager', () => {
       expect(apiClient.confluenceRequest).toHaveBeenCalledTimes(1)
       expect(apiClient.confluenceRequest).toHaveBeenCalledWith(
         'GET',
-        '/content/folder-123?expand=body.atlas_doc_format,body.storage,version,metadata.labels',
+        '/api/v2/pages/folder-123?body-format=atlas_doc_format&include-labels=true&include-version=true',
         expect.any(Object)
       )
     })
@@ -153,16 +171,21 @@ describe('hierarchy-manager', () => {
       apiClient.confluenceRequest.mockResolvedValueOnce({ status: 200, body: { version: { number: 1 }, ...body } })
     }
 
-    it('leaves a native Confluence folder alone', async () => {
-      existingFolder({ type: 'folder', body: { atlas_doc_format: { value: '' } } })
+    it('leaves a native Confluence folder alone, quietly', async () => {
+      // A native folder is not a page, so the v2 pages endpoint answers 404 for it
+      apiClient.getPageByTitle.mockResolvedValueOnce({ results: [{ id: 'folder-123', type: 'folder', ancestors: [] }] })
+      apiClient.confluenceRequest.mockResolvedValueOnce({ status: 404, body: { errors: [{ title: 'Not found' }] } })
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
 
       await hierarchyManager.getOrCreateFolder('Delivery Information Architecture', null, 'TIDIA', folderPath, auth)
 
       expect(apiClient.confluenceRequest).toHaveBeenCalledTimes(1)
+      expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('Could not fetch page content'))
+      errorSpy.mockRestore()
     })
 
     it('leaves a page without the generated label alone', async () => {
-      existingFolder({ type: 'page', body: { atlas_doc_format: { value: '' } }, metadata: { labels: { results: [{ name: 'manual' }] } } })
+      existingFolder({ body: { atlas_doc_format: { value: '' } }, labels: { results: [{ name: 'manual' }] } })
 
       await hierarchyManager.getOrCreateFolder('Delivery Information Architecture', null, 'TIDIA', folderPath, auth)
 
@@ -170,14 +193,14 @@ describe('hierarchy-manager', () => {
     })
 
     it('rewrites a generated page that lacks the warning panel, and reports why an update fails', async () => {
-      existingFolder({ type: 'page', body: { atlas_doc_format: { value: '' } }, metadata: { labels: { results: [{ name: 'generated' }] } } })
-      apiClient.confluenceRequest.mockResolvedValueOnce({ status: 400, body: { message: 'Bad request' } })
+      existingFolder({ body: { atlas_doc_format: { value: '' } }, labels: { results: [{ name: 'generated' }] } })
+      apiClient.confluenceRequest.mockResolvedValueOnce({ status: 400, body: { errors: [{ title: 'Bad request' }] } })
       const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
 
       await hierarchyManager.getOrCreateFolder('Delivery Information Architecture', null, 'TIDIA', folderPath, auth)
 
       expect(apiClient.confluenceRequest).toHaveBeenCalledTimes(2)
-      expect(apiClient.confluenceRequest).toHaveBeenLastCalledWith('PUT', '/content/folder-123', expect.any(Object))
+      expect(apiClient.confluenceRequest).toHaveBeenLastCalledWith('PUT', '/api/v2/pages/folder-123', expect.any(Object))
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('(HTTP 400): Bad request'))
       errorSpy.mockRestore()
     })

@@ -12,6 +12,7 @@ jest.mock('../../lib/confluence/lib/api-client', () => ({
 const {
   setConfig,
   createPagePayload,
+  setFullWidth,
   hasLabel,
   isPageSafeToUpdate,
   addLabelToPage,
@@ -44,16 +45,17 @@ describe('page-manager', () => {
         atlasDoc,
         'parent123',
         null,
-        'TEST',
+        '98765',
         true
       )
 
-      expect(payload.type).toBe('page')
-      expect(payload.title).toBe('Test Page')
-      expect(payload.space.key).toBe('TEST')
-      expect(payload.ancestors).toEqual([{ id: 'parent123' }])
-      expect(payload.body.atlas_doc_format).toBeDefined()
-      expect(payload.body.atlas_doc_format.representation).toBe('atlas_doc_format')
+      expect(payload).toEqual({
+        status: 'current',
+        title: 'Test Page',
+        spaceId: '98765',
+        parentId: 'parent123',
+        body: { representation: 'atlas_doc_format', value: JSON.stringify(atlasDoc) }
+      })
     })
 
     it('should create payload for new page with storage format', () => {
@@ -64,16 +66,14 @@ describe('page-manager', () => {
         content,
         'parent123',
         null,
-        'TEST',
+        '98765',
         false
       )
 
-      expect(payload.body.storage).toBeDefined()
-      expect(payload.body.storage.value).toBe(content)
-      expect(payload.body.storage.representation).toBe('storage')
+      expect(payload.body).toEqual({ representation: 'storage', value: content })
     })
 
-    it('should create update payload with version', () => {
+    it('should create update payload with version and page ID', () => {
       const content = { type: 'doc', content: [] }
 
       const payload = createPagePayload(
@@ -81,26 +81,30 @@ describe('page-manager', () => {
         content,
         null,
         5,
-        'TEST',
-        true
+        null,
+        true,
+        false,
+        'page123'
       )
 
+      expect(payload.id).toBe('page123')
+      expect(payload.status).toBe('current')
       expect(payload.version).toEqual({ number: 5 })
-      expect(payload.space).toBeUndefined()
-      expect(payload.ancestors).toBeUndefined()
+      expect(payload.spaceId).toBeUndefined()
+      expect(payload.parentId).toBeUndefined()
     })
 
     it('keeps the parent out of an update payload unless asked to reparent', () => {
-      const payload = createPagePayload('Test Page', { type: 'doc', content: [] }, 'parent123', 5, 'TEST', true)
+      const payload = createPagePayload('Test Page', { type: 'doc', content: [] }, 'parent123', 5, null, true, false, 'page123')
 
-      expect(payload.ancestors).toBeUndefined()
+      expect(payload.parentId).toBeUndefined()
     })
 
     it('moves the page under the parent on an update when asked to reparent', () => {
-      const payload = createPagePayload('Test Page', { type: 'doc', content: [] }, 'parent123', 5, 'TEST', true, true)
+      const payload = createPagePayload('Test Page', { type: 'doc', content: [] }, 'parent123', 5, null, true, true, 'page123')
 
       expect(payload.version).toEqual({ number: 5 })
-      expect(payload.ancestors).toEqual([{ id: 'parent123' }])
+      expect(payload.parentId).toBe('parent123')
     })
 
     it('should handle string Atlas document', () => {
@@ -118,22 +122,34 @@ describe('page-manager', () => {
         true
       )
 
-      expect(payload.body.atlas_doc_format.value).toBe(atlasJson)
+      expect(payload.body.value).toBe(atlasJson)
     })
 
     it('should omit parent if null or empty', () => {
-      const payload1 = createPagePayload('Test', 'content', null, null, 'TEST', false)
-      const payload2 = createPagePayload('Test', 'content', '', null, 'TEST', false)
+      const payload1 = createPagePayload('Test', 'content', null, null, '98765', false)
+      const payload2 = createPagePayload('Test', 'content', '', null, '98765', false)
 
-      expect(payload1.ancestors).toBeUndefined()
-      expect(payload2.ancestors).toBeUndefined()
+      expect(payload1.parentId).toBeUndefined()
+      expect(payload2.parentId).toBeUndefined()
+    })
+  })
+
+  describe('setFullWidth', () => {
+    it('sets both appearance properties to full width through the v2 API', async () => {
+      confluenceRequest.mockResolvedValue({ status: 200, body: {} })
+
+      expect(await setFullWidth('page123', { username: 'user', apiToken: 'token' })).toBe(true)
+
+      expect(confluenceRequest).toHaveBeenCalledWith('POST', '/api/v2/pages/page123/properties',
+        expect.objectContaining({ body: { key: 'content-appearance-draft', value: 'full-width' } }))
+      expect(confluenceRequest).toHaveBeenCalledWith('POST', '/api/v2/pages/page123/properties',
+        expect.objectContaining({ body: { key: 'content-appearance-published', value: 'full-width' } }))
     })
 
-    it('should include metadata properties', () => {
-      const payload = createPagePayload('Test', 'content', null, null, 'TEST', false)
+    it('reports a refused property without throwing', async () => {
+      confluenceRequest.mockResolvedValue({ status: 400, body: { errors: [{ title: 'value: must not be null' }] } })
 
-      expect(payload.metadata.properties['content-appearance-draft'].value).toBe('full-width')
-      expect(payload.metadata.properties['content-appearance-published'].value).toBe('full-width')
+      expect(await setFullWidth('page123', { username: 'user', apiToken: 'token' })).toBe(false)
     })
   })
 
@@ -157,7 +173,7 @@ describe('page-manager', () => {
       expect(result).toBe(true)
       expect(confluenceRequest).toHaveBeenCalledWith(
         'GET',
-        '/content/page123/label?limit=100',
+        '/api/v2/pages/page123/labels?limit=100',
         expect.any(Object)
       )
     })
@@ -385,7 +401,7 @@ describe('page-manager', () => {
       expect(result.usable).toBe(false)
       expect(confluenceRequest).toHaveBeenCalledWith(
         'DELETE',
-        '/content/page123?permanent=true',
+        '/api/v2/pages/page123?purge=true',
         expect.any(Object)
       )
     })

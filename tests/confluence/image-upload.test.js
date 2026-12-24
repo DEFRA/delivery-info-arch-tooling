@@ -168,12 +168,12 @@ describe('uploadImageAttachment', () => {
     mockResponse(200, { results: [] })
     confluenceRequest.mockResolvedValueOnce({
       status: 200,
-      body: { results: [{ id: 'att9', title: 'Diagram.SVG', extensions: { fileId: 'file-9' } }] }
+      body: { results: [{ id: 'att9', title: 'Diagram.SVG', fileId: 'file-9' }] }
     })
 
     const result = await uploadImageAttachment('123', imagePath, auth)
 
-    expect(confluenceRequest).toHaveBeenCalledWith('GET', '/content/123/child/attachment', { auth })
+    expect(confluenceRequest).toHaveBeenCalledWith('GET', '/api/v2/pages/123/attachments?filename=diagram.svg', { auth })
     expect(result).toEqual({ attachmentId: 'att9', fileId: 'file-9', filename: 'diagram.svg' })
   })
 
@@ -210,8 +210,8 @@ describe('findUnchangedAttachment', () => {
     id: 'att5',
     title: 'diagram.svg',
     version: { number: 13 },
-    extensions: { fileId: 'file-13' },
-    _links: { download: '/download/attachments/123/diagram.svg?version=13&api=v2' }
+    fileId: 'file-13',
+    downloadLink: '/download/attachments/123/diagram.svg?version=13&api=v2'
   }
   const listing = (results, links = { base: 'https://other.example/wiki' }) => ({
     status: 200,
@@ -241,7 +241,7 @@ describe('findUnchangedAttachment', () => {
     const result = await findUnchangedAttachment('123', imagePath, auth)
 
     expect(confluenceRequest).toHaveBeenCalledWith(
-      'GET', '/content/123/child/attachment?filename=diagram.svg&expand=version', { auth }
+      'GET', '/api/v2/pages/123/attachments?filename=diagram.svg', { auth }
     )
     expect(fetchSpy).toHaveBeenCalledWith(
       'https://other.example/wiki/download/attachments/123/diagram.svg?version=13&api=v2',
@@ -281,7 +281,7 @@ describe('findUnchangedAttachment', () => {
   })
 
   it('returns null without downloading when the listing reports a different size', async () => {
-    confluenceRequest.mockResolvedValueOnce(listing([{ ...attachment, extensions: { fileId: 'file-13', fileSize: 999 } }]))
+    confluenceRequest.mockResolvedValueOnce(listing([{ ...attachment, fileSize: 999 }]))
 
     const result = await findUnchangedAttachment('123', imagePath, auth)
 
@@ -290,7 +290,7 @@ describe('findUnchangedAttachment', () => {
   })
 
   it('downloads and compares when the listing reports the same size', async () => {
-    confluenceRequest.mockResolvedValueOnce(listing([{ ...attachment, extensions: { fileId: 'file-13', fileSize: Buffer.byteLength(svg) } }]))
+    confluenceRequest.mockResolvedValueOnce(listing([{ ...attachment, fileSize: Buffer.byteLength(svg) }]))
 
     const result = await findUnchangedAttachment('123', imagePath, auth)
 
